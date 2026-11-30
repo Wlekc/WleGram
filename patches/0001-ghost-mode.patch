@@ -1,1 +1,82 @@
-
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuGhostSettings.swift b/submodules/TelegramCore/Sources/Ayu/AyuGhostSettings.swift
+new file mode 100644
+index 0000000..e5cdf24
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuGhostSettings.swift
+@@ -0,0 +1,33 @@
++import Foundation
++
++/// Ghost mode switches (AyuGram-style). Stored in UserDefaults, all enabled by default.
++public enum AyuGhostSettings {
++    private static let hideReadReceiptsKey = "ayu.ghost.hideReadReceipts"
++    private static let hideTypingKey = "ayu.ghost.hideTyping"
++    private static let hideOnlineKey = "ayu.ghost.hideOnline"
++
++    private static func value(_ key: String) -> Bool {
++        if UserDefaults.standard.object(forKey: key) == nil {
++            return true
++        }
++        return UserDefaults.standard.bool(forKey: key)
++    }
++
++    /// Do not tell the server that incoming messages were read. The local read state is kept.
++    public static var hideReadReceipts: Bool {
++        get { return value(hideReadReceiptsKey) }
++        set { UserDefaults.standard.set(newValue, forKey: hideReadReceiptsKey) }
++    }
++
++    /// Do not send "typing", "recording voice" and similar activities.
++    public static var hideTyping: Bool {
++        get { return value(hideTypingKey) }
++        set { UserDefaults.standard.set(newValue, forKey: hideTypingKey) }
++    }
++
++    /// Do not send the online status.
++    public static var hideOnline: Bool {
++        get { return value(hideOnlineKey) }
++        set { UserDefaults.standard.set(newValue, forKey: hideOnlineKey) }
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
+index 7256668..433b6fa 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
+@@ -43,6 +43,11 @@ private final class AccountPresenceManagerImpl {
+     }
+     
+     private func updatePresence(_ isOnline: Bool) {
++        if AyuGhostSettings.hideOnline {
++            self.onlineTimer?.invalidate()
++            self.onlineTimer = nil
++            return
++        }
+         let request: Signal<Api.Bool, MTRpcError>
+         if isOnline {
+             let timer = SignalKitTimer(timeout: 30.0, repeat: false, completion: { [weak self] in
+diff --git a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
+index e8e0887..f5f4c6b 100644
+--- a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
++++ b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
+@@ -142,6 +142,9 @@ private func actionFromActivity(_ activity: PeerInputActivity?) -> Api.SendMessa
+ }
+ 
+ private func requestActivity(postbox: Postbox, network: Network, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?, activity: PeerInputActivity?) -> Signal<Void, NoError> {
++    if AyuGhostSettings.hideTyping {
++        return .complete()
++    }
+     return postbox.transaction { transaction -> Signal<Void, NoError> in
+         if let peer = transaction.getPeer(peerId) {
+             if peerId == accountPeerId {
+diff --git a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
+index b2e6589..1977039 100644
+--- a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
++++ b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
+@@ -437,7 +437,7 @@ func synchronizePeerReadState(network: Network, postbox: Postbox, stateManager:
+ 
+     return keepsReadState
+     |> mapToSignal { keepsReadState -> Signal<Never, PeerReadStateValidationError> in
+-        if !keepsReadState {
++        if !keepsReadState || AyuGhostSettings.hideReadReceipts {
+             return confirmSynchronized(postbox: postbox, peerId: peerId)
+             |> ignoreValues
+         }
