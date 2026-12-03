@@ -53,6 +53,23 @@ if ls "$ROOT"/patches/*.patch >/dev/null 2>&1; then
   done
 fi
 
+# 4.5 Диагностика: откуда берётся ошибка про aps-environment
+echo "=== fake-codesigning ==="
+ls -la "$SRC/build-system/fake-codesigning" "$SRC/build-system/fake-codesigning/profiles" 2>&1 | head -60 || true
+echo "=== aps-environment: где проверяется ==="
+F="$(grep -rl 'Could not find a valid aps-environment' "$SRC/build-system" --include='*.py' 2>/dev/null | head -1 || true)"
+if [ -n "${F:-}" ]; then
+  echo "FILE: $F"
+  grep -n -B30 -A5 'Could not find a valid aps-environment' "$F" || true
+fi
+echo "=== файлы про подпись ==="
+find "$SRC/build-system" -maxdepth 3 \( -iname '*codesign*' -o -iname '*provision*' \) 2>/dev/null | head -30 || true
+echo "=== опции Make.py build ==="
+python3 "$SRC/build-system/Make/Make.py" build --help 2>&1 | head -80 || true
+echo "=== README: подпись ==="
+grep -n -i -B1 -A3 "codesigning\|fake" "$SRC/README.md" 2>/dev/null | head -60 || true
+echo "=== конец диагностики ==="
+
 # 5. Сборка
 cd "$SRC"
 python3 build-system/Make/Make.py \
