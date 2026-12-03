@@ -1,0 +1,22 @@
+workflows:
+  ayugram-ios:
+    name: AyuGram iOS (Telegram-iOS + patches)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      # В Codemagic: Teams/Apps -> Environment variables -> группа "telegram"
+      # Переменные группы: API_ID, API_HASH, BUNDLE_ID, TEAM_ID
+      groups:
+        - telegram
+      vars:
+        # Коммит Telegram-iOS, под который написаны патчи.
+        TG_REF: "24638bc69bd083981b178dd1e7f921eebbf7fc46"
+      # versions.json этого коммита требует Xcode 27.1.
+      # "latest" в Codemagic сейчас указывает на 26.x, поэтому версия задана явно.
+      xcode: 27.1
+    scripts:
+      - name: Build IPA
+        script: bash scripts/build.sh
+    artifacts:
+      - build/artifacts/*.ipa
+      - build/artifacts/*.log
