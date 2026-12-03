@@ -5,6 +5,8 @@ set -euo pipefail
 : "${API_HASH:?Задай API_HASH в группе telegram}"
 : "${TG_REF:?Не задан TG_REF в codemagic.yaml}"
 APP_NAME="${APP_NAME:-WleGram}"
+# Репозиторий-основа. Чтобы взять форк (например Swiftgram), поменяй TG_REPO и TG_REF.
+TG_REPO="${TG_REPO:-https://github.com/TelegramMessenger/Telegram-iOS.git}"
 # Сколько секунд даём самой сборке. Лимит Codemagic 120 минут, часть уходит
 # на подготовку и выгрузку кэша, поэтому по умолчанию 90 минут.
 BUILD_LIMIT="${BUILD_LIMIT:-5400}"
@@ -44,7 +46,7 @@ if metal_ok; then echo "Metal OK"; else echo "WARNING: Metal toolchain не на
 
 # --- 1. Исходники нужного коммита ---
 if [ ! -d "$SRC/.git" ]; then
-  git clone https://github.com/TelegramMessenger/Telegram-iOS.git "$SRC"
+  git clone "$TG_REPO" "$SRC"
 fi
 git -C "$SRC" checkout "$TG_REF"
 git -C "$SRC" submodule update --init --recursive
@@ -114,6 +116,14 @@ if python3 "$ROOT/scripts/refresh_profiles.py" "$SRC/build-system/fake-codesigni
   CODESIGN_DIR="$ROOT/fake-codesigning-fresh"
 else
   echo "WARNING: не удалось продлить профили, использую оригинальные (может упасть из-за срока действия)"
+fi
+
+# --- 4.6 Импорт фейковых сертификатов в keychain (как в официальном CI Telegram) ---
+if [ -f "$SRC/build-system/Make/ImportCertificates.py" ]; then
+  (cd "$SRC" && python3 build-system/Make/ImportCertificates.py --path "$CODESIGN_DIR/certs") \
+    || echo "WARNING: не удалось импортировать сертификаты, подпись может упасть"
+else
+  echo "ImportCertificates.py не найден, пропускаю"
 fi
 
 # --- 5. Сборка (с ограничением по времени) ---
