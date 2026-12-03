@@ -12,6 +12,8 @@ workflows:
       vars:
         # Коммит Telegram-iOS, под который написаны патчи.
         TG_REF: "24638bc69bd083981b178dd1e7f921eebbf7fc46"
+        # Основа. Чтобы взять форк, добавь TG_REPO и поменяй TG_REF на его коммит:
+        # TG_REPO: "https://github.com/Swiftgram/Telegram-iOS.git"
         # Название приложения на иконке.
         APP_NAME: "WleGram"
         # Секунд на саму сборку; если не уложится, кэш сохранится и
