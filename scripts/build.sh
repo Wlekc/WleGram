@@ -1,71 +1,78 @@
 #!/usr/bin/env bash
-# Сборка Telegram-iOS с патчами AyuGram.
-# Запускается из корня этого репозитория (Codemagic делает это сам).
 set -euo pipefail
 
-: "${API_ID:?Не задан API_ID}"
-: "${API_HASH:?Не задан API_HASH}"
-: "${BUNDLE_ID:?Не задан BUNDLE_ID}"
-: "${TEAM_ID:?Не задан TEAM_ID}"
+: "${API_ID:?Задай API_ID в группе telegram}"
+: "${API_HASH:?Задай API_HASH в группе telegram}"
+: "${BUNDLE_ID:?Задай BUNDLE_ID в группе telegram}"
+: "${TEAM_ID:?Задай TEAM_ID в группе telegram}"
+: "${TG_REF:?}"
+APP_NAME="${APP_NAME:-WleGram}"
 
-TG_REF="${TG_REF:-master}"
-REPO_ROOT="$(pwd)"
-WORK="$REPO_ROOT/work"
-OUT="$REPO_ROOT/build/artifacts"
+ROOT="$(pwd)"
+SRC="$ROOT/Telegram-iOS"
+OUT="$ROOT/build/artifacts"
 mkdir -p "$OUT"
-rm -rf "$WORK"
-mkdir -p "$WORK"
 
-echo "==> Клонирую Telegram-iOS ($TG_REF)"
-git clone --recursive -j8 https://github.com/TelegramMessenger/Telegram-iOS.git "$WORK/Telegram-iOS"
-cd "$WORK/Telegram-iOS"
-git checkout "$TG_REF"
-git submodule update --init --recursive
+brew install bazelisk python@3.11 || true
 
-echo "==> Применяю патчи"
-bash "$REPO_ROOT/scripts/apply_patches.sh" "$PWD" "$REPO_ROOT/patches"
+# 1. Исходники нужного коммита
+if [ ! -d "$SRC/.git" ]; then
+  git clone https://github.com/TelegramMessenger/Telegram-iOS.git "$SRC"
+fi
+git -C "$SRC" checkout "$TG_REF"
+git -C "$SRC" submodule update --init --recursive
 
-echo "==> Готовлю конфиг сборки"
-# Берём шаблон из самого репозитория, чтобы набор полей всегда совпадал с версией Telegram-iOS.
-python3 - <<'PY'
-import json, os
-src = "build-system/template_minimal_development_configuration.json"
-cfg = json.load(open(src))
-overrides = {
-    "api_id": os.environ["API_ID"],
-    "api_hash": os.environ["API_HASH"],
-    "bundle_id": os.environ["BUNDLE_ID"],
-    "team_id": os.environ["TEAM_ID"],
+# 2. Конфиг сборки (ключи только из переменных окружения)
+cat > "$ROOT/build-config.json" <<JSON
+{
+  "bundle_id": "$BUNDLE_ID",
+  "api_id": "$API_ID",
+  "api_hash": "$API_HASH",
+  "team_id": "$TEAM_ID",
+  "app_center_id": "0",
+  "is_internal_build": "false",
+  "is_appstore_build": "false",
+  "appstore_id": "0",
+  "app_specific_url_scheme": "tg",
+  "premium_iap_product_id": "",
+  "enable_siri": false,
+  "enable_icloud": false
 }
-for k, v in overrides.items():
-    if k not in cfg:
-        print(f"ВНИМАНИЕ: в шаблоне нет поля {k}, добавляю")
-    cfg[k] = v
-json.dump(cfg, open("build-system/ayu-config.json", "w"), indent=2)
-print("Конфиг записан: build-system/ayu-config.json")
-PY
+JSON
 
-BUILD_NUMBER_VALUE=$((100000 + ${BUILD_NUMBER:-1}))
+# 3. Название на иконке
+find "$SRC/Telegram" -name 'InfoPlist.strings' -print0 | while IFS= read -r -d '' f; do
+  sed -i '' -E "s/(CFBundleDisplayName\"? *= *\")[^\"]*(\")/\1${APP_NAME}\2/; s/(CFBundleName\"? *= *\")[^\"]*(\")/\1${APP_NAME}\2/" "$f" 2>/dev/null || true
+done
 
-echo "==> Собираю IPA (подпись-заглушка, переподписывается при установке)"
-set +e
-python3 build-system/Make/Make.py \
-  --overrideXcodeVersion \
-  --cacheDir="$HOME/telegram-bazel-cache" \
-  build \
-  --configurationPath=build-system/ayu-config.json \
-  --codesigningInformationPath=build-system/fake-codesigning \
-  --buildNumber="$BUILD_NUMBER_VALUE" \
-  --configuration=release_arm64 2>&1 | tee "$OUT/build.log"
-STATUS=${PIPESTATUS[0]}
-set -e
-
-echo "==> Ищу IPA"
-find . -name "*.ipa" -not -path "./third-party/*" -exec cp -v {} "$OUT/" \; || true
-
-if [ "$STATUS" -ne 0 ]; then
-  echo "Сборка завершилась с ошибкой (код $STATUS). Лог: build/artifacts/build.log"
-  exit "$STATUS"
+# 4. Патчи AyuGram
+if ls "$ROOT"/patches/*.patch >/dev/null 2>&1; then
+  for p in "$ROOT"/patches/*.patch; do
+    echo "Applying $p"
+    git -C "$SRC" apply "$p"
+  done
 fi
 
-ls -lh "$OUT"
+# 5. Сборка
+cd "$SRC"
+python3 build-system/Make/Make.py \
+  --cacheDir="$HOME/telegram-bazel-cache" \
+  build \
+  --configurationPath="$ROOT/build-config.json" \
+  --codesigningInformationPath="$SRC/build-system/fake-codesigning" \
+  --buildNumber=100001 \
+  --configuration=release_arm64 2>&1 | tee "$OUT/build.log"
+
+IPA="$(find "$SRC/bazel-bin" -name 'Telegram.ipa' | head -n 1)"
+cp "$IPA" "$OUT/WleGram.ipa"
+
+# 6. Версия для sideload: без расширений (PlugIns/Watch),
+#    чтобы бесплатный Apple ID не упирался в лимит App ID
+TMP="$(mktemp -d)"
+unzip -q "$OUT/WleGram.ipa" -d "$TMP"
+APP="$(find "$TMP/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
+rm -rf "$APP/PlugIns" "$APP/Watch"
+(cd "$TMP" && zip -qry "$OUT/WleGram-sideload.ipa" Payload)
+
+echo "Done:"
+ls -la "$OUT"
