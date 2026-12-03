@@ -5,15 +5,26 @@ workflows:
     max_build_duration: 120
     environment:
       # В Codemagic: Teams/Apps -> Environment variables -> группа "telegram"
-      # Переменные группы: API_ID, API_HASH, BUNDLE_ID, TEAM_ID
+      # Нужны только API_ID и API_HASH (Secure).
+      # BUNDLE_ID и TEAM_ID задавать не нужно: они зашиты в scripts/build.sh.
       groups:
         - telegram
       vars:
         # Коммит Telegram-iOS, под который написаны патчи.
         TG_REF: "24638bc69bd083981b178dd1e7f921eebbf7fc46"
+        # Название приложения на иконке.
+        APP_NAME: "WleGram"
+        # Секунд на саму сборку; если не уложится, кэш сохранится и
+        # следующий запуск продолжит с того же места.
+        BUILD_LIMIT: "5400"
+        # Запасной вариант, если кэш не сохраняется или время опять выходит:
+        # поставь "debug_arm64" (собирается быстрее, но приложение тяжелее).
+        BUILD_CONFIG: "release_arm64"
       # versions.json этого коммита требует Xcode 27.1.
-      # "latest" в Codemagic сейчас указывает на 26.x, поэтому версия задана явно.
       xcode: 27.1
+    cache:
+      cache_paths:
+        - $HOME/telegram-bazel-cache
     scripts:
       - name: Build IPA
         script: bash scripts/build.sh
