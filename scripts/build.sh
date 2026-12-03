@@ -107,6 +107,15 @@ if ls "$ROOT"/patches/*.patch >/dev/null 2>&1; then
   done
 fi
 
+# --- 4.5 Продлеваем срок действия фейковых профилей ---
+# rules_apple отказывается собирать с просроченным профилем (ExpirationDate в прошлом).
+CODESIGN_DIR="$SRC/build-system/fake-codesigning"
+if python3 "$ROOT/scripts/refresh_profiles.py" "$SRC/build-system/fake-codesigning" "$ROOT/fake-codesigning-fresh"; then
+  CODESIGN_DIR="$ROOT/fake-codesigning-fresh"
+else
+  echo "WARNING: не удалось продлить профили, использую оригинальные (может упасть из-за срока действия)"
+fi
+
 # --- 5. Сборка (с ограничением по времени) ---
 cd "$SRC"
 set +e
@@ -115,7 +124,7 @@ perl -e 'alarm shift; exec @ARGV' "$BUILD_LIMIT" \
     --cacheDir="$CACHE_DIR" \
     build \
     --configurationPath="$ROOT/build-config.json" \
-    --codesigningInformationPath="$SRC/build-system/fake-codesigning" \
+    --codesigningInformationPath="$CODESIGN_DIR" \
     --buildNumber=100001 \
     --configuration="$BUILD_CONFIG" 2>&1 | tee "$OUT/build.log"
 STATUS=${PIPESTATUS[0]}
