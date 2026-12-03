@@ -3,8 +3,13 @@ set -euo pipefail
 
 : "${API_ID:?Задай API_ID в группе telegram}"
 : "${API_HASH:?Задай API_HASH в группе telegram}"
-: "${TG_REF:?}"
+: "${TG_REF:?Не задан TG_REF в codemagic.yaml}"
 APP_NAME="${APP_NAME:-WleGram}"
+# Сколько секунд даём самой сборке. Лимит Codemagic 120 минут, часть уходит
+# на подготовку и выгрузку кэша, поэтому по умолчанию 90 минут.
+BUILD_LIMIT="${BUILD_LIMIT:-5400}"
+# release_arm64 (медленнее, оптимизированный) или debug_arm64 (заметно быстрее, но тяжелее и медленнее в работе)
+BUILD_CONFIG="${BUILD_CONFIG:-release_arm64}"
 
 # Фейковые профили из fake-codesigning выписаны на этот Team ID и Bundle ID.
 # Make.py берёт только профили, чей application-identifier начинается с
@@ -12,23 +17,39 @@ APP_NAME="${APP_NAME:-WleGram}"
 # Sideloadly/AltStore при установке сами заменят Bundle ID на уникальный.
 BUNDLE_ID="ph.telegra.Telegraph"
 TEAM_ID="C67CF9S4VU"
-export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 
 ROOT="$(pwd)"
 SRC="$ROOT/Telegram-iOS"
 OUT="$ROOT/build/artifacts"
-mkdir -p "$OUT"
+CACHE_DIR="$HOME/telegram-bazel-cache"
+mkdir -p "$OUT" "$CACHE_DIR"
 
-brew install bazelisk python@3.11 || true
+echo "=== окружение ==="
+xcodebuild -version || true
+echo "cpu: $(sysctl -n hw.ncpu 2>/dev/null || echo ?), ram bytes: $(sysctl -n hw.memsize 2>/dev/null || echo ?)"
+df -h / | tail -1 || true
+python3 --version || true
+echo "bazel disk cache: $(du -sh "$CACHE_DIR" 2>/dev/null | cut -f1 || echo 0)"
 
-# 1. Исходники нужного коммита
+# --- Metal-тулчейн (в новых Xcode ставится отдельно) ---
+metal_ok() { xcrun metal --version >/dev/null 2>&1; }
+if ! metal_ok; then
+  for i in 1 2 3; do
+    echo "Загружаю Metal Toolchain (попытка $i)"
+    if xcodebuild -downloadComponent MetalToolchain; then break; fi
+    sleep 15
+  done
+fi
+if metal_ok; then echo "Metal OK"; else echo "WARNING: Metal toolchain не найден, сборка может упасть на .metal"; fi
+
+# --- 1. Исходники нужного коммита ---
 if [ ! -d "$SRC/.git" ]; then
   git clone https://github.com/TelegramMessenger/Telegram-iOS.git "$SRC"
 fi
 git -C "$SRC" checkout "$TG_REF"
 git -C "$SRC" submodule update --init --recursive
 
-# 2. Конфиг сборки (ключи только из переменных окружения)
+# --- 2. Конфиг сборки (ключи только из переменных окружения) ---
 cat > "$ROOT/build-config.json" <<JSON
 {
   "bundle_id": "$BUNDLE_ID",
@@ -46,12 +67,39 @@ cat > "$ROOT/build-config.json" <<JSON
 }
 JSON
 
-# 3. Название на иконке
-find "$SRC/Telegram" -name 'InfoPlist.strings' -print0 | while IFS= read -r -d '' f; do
-  sed -i '' -E "s/(CFBundleDisplayName\"? *= *\")[^\"]*(\")/\1${APP_NAME}\2/; s/(CFBundleName\"? *= *\")[^\"]*(\")/\1${APP_NAME}\2/" "$f" 2>/dev/null || true
+# --- 3. Название на иконке ---
+# Правим и InfoPlist.strings (любая кодировка), и основной Info.plist.
+APP_NAME="$APP_NAME" python3 - "$SRC/Telegram" <<'PY_NAME'
+import os, re, sys
+root = sys.argv[1]
+name = os.environ["APP_NAME"]
+pat = re.compile(r'("?(?:CFBundleDisplayName|CFBundleName)"?\s*=\s*")[^"]*(")')
+changed = 0
+for dp, _, fs in os.walk(root):
+    for f in fs:
+        if f != "InfoPlist.strings":
+            continue
+        p = os.path.join(dp, f)
+        raw = open(p, "rb").read()
+        enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+        try:
+            txt = raw.decode(enc)
+        except Exception:
+            continue
+        new = pat.sub(lambda m: m.group(1) + name + m.group(2), txt)
+        if new != txt:
+            open(p, "wb").write(new.encode(enc))
+            changed += 1
+print("InfoPlist.strings изменено:", changed)
+PY_NAME
+for PL in "$SRC/Telegram/Telegram-iOS/Info.plist"; do
+  if [ -f "$PL" ]; then
+    plutil -replace CFBundleDisplayName -string "$APP_NAME" "$PL" || true
+    plutil -replace CFBundleName -string "$APP_NAME" "$PL" || true
+  fi
 done
 
-# 4. Патчи AyuGram
+# --- 4. Патчи AyuGram ---
 if ls "$ROOT"/patches/*.patch >/dev/null 2>&1; then
   for p in "$ROOT"/patches/*.patch; do
     echo "Applying $p"
@@ -59,26 +107,57 @@ if ls "$ROOT"/patches/*.patch >/dev/null 2>&1; then
   done
 fi
 
-# 5. Сборка
+# --- 5. Сборка (с ограничением по времени) ---
 cd "$SRC"
-python3 build-system/Make/Make.py \
-  --cacheDir="$HOME/telegram-bazel-cache" \
-  build \
-  --configurationPath="$ROOT/build-config.json" \
-  --codesigningInformationPath="$SRC/build-system/fake-codesigning" \
-  --buildNumber=100001 \
-  --configuration=release_arm64 2>&1 | tee "$OUT/build.log"
+set +e
+perl -e 'alarm shift; exec @ARGV' "$BUILD_LIMIT" \
+  python3 build-system/Make/Make.py \
+    --cacheDir="$CACHE_DIR" \
+    build \
+    --configurationPath="$ROOT/build-config.json" \
+    --codesigningInformationPath="$SRC/build-system/fake-codesigning" \
+    --buildNumber=100001 \
+    --configuration="$BUILD_CONFIG" 2>&1 | tee "$OUT/build.log"
+STATUS=${PIPESTATUS[0]}
+set -e
 
-IPA="$(find "$SRC/bazel-bin" -name 'Telegram.ipa' | head -n 1)"
+BAZEL_BIN="$(ls "$SRC"/build-input/bazel-* 2>/dev/null | head -n 1 || true)"
+
+if [ "$STATUS" -eq 142 ]; then
+  echo ""
+  echo "=== ВРЕМЯ ВЫШЛО ==="
+  echo "Сборка не уложилась в $BUILD_LIMIT секунд (конфигурация $BUILD_CONFIG)."
+  echo "Размер кэша Bazel сейчас: $(du -sh "$CACHE_DIR" 2>/dev/null | cut -f1)"
+  echo "Кэш должен сохраниться: запусти сборку ещё раз,"
+  echo "следующий прогон продолжит с того места, где остановился этот."
+  if [ -n "$BAZEL_BIN" ]; then "$BAZEL_BIN" shutdown || true; fi
+  exit 0   # намеренно 0, чтобы Codemagic сохранил кэш
+fi
+
+if [ "$STATUS" -ne 0 ]; then
+  echo ""
+  echo "=== СБОРКА УПАЛА (код $STATUS). Строки с ошибками: ==="
+  grep -n "ERROR\|error:" "$OUT/build.log" | tail -n 25 || true
+  exit "$STATUS"
+fi
+
+# --- 6. Ищем IPA ---
+IPA="$(find -L "$SRC/bazel-bin" -maxdepth 4 -name 'Telegram.ipa' 2>/dev/null | head -n 1 || true)"
+if [ -z "$IPA" ]; then
+  IPA="$(find "$HOME/Library/Caches/bazel" -name 'Telegram.ipa' 2>/dev/null | head -n 1 || true)"
+fi
+if [ -z "$IPA" ]; then
+  echo "ОШИБКА: сборка прошла, но Telegram.ipa не найден"
+  exit 1
+fi
 cp "$IPA" "$OUT/WleGram.ipa"
 
-# 6. Версия для sideload: без расширений (PlugIns/Watch),
-#    чтобы бесплатный Apple ID не упирался в лимит App ID
+# --- 7. Версия для sideload: без расширений (PlugIns/Watch) ---
 TMP="$(mktemp -d)"
 unzip -q "$OUT/WleGram.ipa" -d "$TMP"
 APP="$(find "$TMP/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
 rm -rf "$APP/PlugIns" "$APP/Watch"
 (cd "$TMP" && zip -qry "$OUT/WleGram-sideload.ipa" Payload)
 
-echo "Done:"
+echo "Готово:"
 ls -la "$OUT"
